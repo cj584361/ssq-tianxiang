@@ -1,22 +1,22 @@
 {
   "ok": true,
   "cached": false,
-  "updatedAt": "2026-12-13T14:00:24.281Z",
+  "updatedAt": "2026-12-15T14:00:33.653Z",
   "data": {
-    "issue": "2026143",
-    "date": "2026-12-13",
-    "week": "日",
+    "issue": "2026144",
+    "date": "2026-12-15",
+    "week": "二",
     "reds": [
-      7,
-      15,
-      17,
-      21,
+      10,
+      13,
       27,
-      30
+      30,
+      31,
+      32
     ],
-    "blue": 14,
+    "blue": 8,
     "sales": 0,
     "pool": 0,
-    "detail": "https://www.cwl.gov.cn/c/2026/12/13/676149.shtml"
+    "detail": "https://www.cwl.gov.cn/c/2026/12/15/676363.shtml"
   }
 }
