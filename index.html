@@ -427,6 +427,40 @@
     margin-top: var(--sp-3);
   }
 
+  /* ---------- 取号方式三选一 ---------- */
+  .mode-switch {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    margin-top: var(--sp-4);
+    border-radius: var(--r-md);
+    background: var(--surface-2);
+    border: 1px solid var(--line-soft);
+  }
+
+  .mode-btn {
+    flex: 1;
+    height: 32px;
+    padding: 0 var(--sp-1);
+    border: none;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-3);
+    font-size: var(--fs-sm);
+    font-family: inherit;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+
+  .mode-btn--active {
+    background: var(--surface-3);
+    color: var(--gold-soft);
+    font-weight: 600;
+    box-shadow: inset 0 0 0 1px var(--gold-dark);
+  }
+
   .nums-main {
     padding: var(--sp-2) 0 var(--sp-1);
   }
@@ -1048,6 +1082,12 @@
       <div class="card-note">双色球 · 6 红 1 蓝</div>
     </div>
 
+    <div class="mode-switch" id="modeSwitch" role="group" aria-label="取号方式">
+      <button class="mode-btn mode-btn--active" id="btnModeSky" type="button" data-mode="sky" aria-pressed="true">天象</button>
+      <button class="mode-btn" id="btnModeHot" type="button" data-mode="hot" aria-pressed="false">近50期热号</button>
+      <button class="mode-btn" id="btnModeCold" type="button" data-mode="cold" aria-pressed="false">近50期冷号</button>
+    </div>
+
     <div class="nums-main">
       <div class="balls" id="mainBalls"></div>
     </div>
@@ -1237,7 +1277,9 @@ var STORAGE_KEYS = {
   /* 号源：参与取号的个人随机数，让同一天不同人不会算出同一组号 */
   seedSource: "sky.ssq.seedsource.v1",
   /* 一次买几注，1–5 */
-  ticketCount: "sky.ssq.tickets.v1"
+  ticketCount: "sky.ssq.tickets.v1",
+  /* 取号方式：sky 天象 / hot 近 50 期热号 / cold 近 50 期冷号 */
+  drawMode: "sky.ssq.drawmode.v1"
 };
 
 /* ==================================================================
@@ -1617,6 +1659,156 @@ function drawNumbers(basisText, salt, seedSource) {
   return { reds: reds, blue: blue };
 }
 
+/** 取号方式：天象（默认）、近 50 期热号、近 50 期冷号 */
+var DRAW_MODE_SKY = "sky";
+var DRAW_MODE_HOT = "hot";
+var DRAW_MODE_COLD = "cold";
+var DRAW_MODES = [DRAW_MODE_SKY, DRAW_MODE_HOT, DRAW_MODE_COLD];
+
+/** 热号 / 冷号统计的期数 */
+var HOT_WINDOW = 50;
+
+/** 把任意输入夹到合法取号方式，认不出就当「天象」 */
+function clampDrawMode(value) {
+  return DRAW_MODES.indexOf(value) !== -1 ? value : DRAW_MODE_SKY;
+}
+
+/**
+ * 从开奖归档里取最近 count 期号码齐全的，按期号升序。
+ * 归档还没加载、或号码残缺的记录直接跳过，不拿坏数据凑数。
+ * @param {number} count - 要几期
+ * @returns {Array<{issue: string, date: string, reds: number[], blue: number}>}
+ */
+function recentDraws(count) {
+  var arch = state.drawArchive || {};
+  var list = [];
+
+  for (var key in arch) {
+    if (!Object.prototype.hasOwnProperty.call(arch, key)) continue;
+    var row = arch[key];
+    if (!row || !Array.isArray(row.reds) || row.reds.length !== SSQ_RULES.redCount) continue;
+
+    var reds = row.reds.map(function toNumber(n) { return parseInt(n, 10); });
+    if (reds.some(function isBad(n) { return isNaN(n) || n < SSQ_RULES.redMin || n > SSQ_RULES.redMax; })) continue;
+
+    var blue = parseInt(row.blue, 10);
+    if (isNaN(blue) || blue < SSQ_RULES.blueMin || blue > SSQ_RULES.blueMax) continue;
+
+    var issue = parseInt(key, 10);
+    if (isNaN(issue)) continue;
+
+    list.push({ issue: issue, date: row.date || "", reds: reds, blue: blue });
+  }
+
+  list.sort(function byIssue(a, b) { return a.issue - b.issue; });
+  var tail = list.slice(-count);
+  return tail.map(function toRow(row) {
+    return { issue: String(row.issue), date: row.date, reds: row.reds, blue: row.blue };
+  });
+}
+
+/**
+ * 统计最近 50 期的红蓝球出现次数，按取号方式折成权重。
+ *
+ * 热号：出现次数越多权重越大；冷号：反过来，出现越少权重越大。
+ * 每项都加 1 保底，避免 0 次的球权重为 0 被完全排除在外。
+ * 数据不足 50 期就返回 null——宁可不生成，也不拿残缺样本冒充「近 50 期」。
+ *
+ * @param {string} mode - hot / cold
+ * @returns {object|null} 权重与频次，供抽号与显示依据共用
+ */
+function recentWeights(mode) {
+  if (mode !== DRAW_MODE_HOT && mode !== DRAW_MODE_COLD) return null;
+
+  var draws = recentDraws(HOT_WINDOW);
+  if (draws.length < HOT_WINDOW) return null;
+
+  var redCounts = [];
+  var blueCounts = [];
+  var i;
+  for (i = 0; i <= SSQ_RULES.redMax; i++) redCounts.push(0);
+  for (i = 0; i <= SSQ_RULES.blueMax; i++) blueCounts.push(0);
+
+  draws.forEach(function eachDraw(draw) {
+    draw.reds.forEach(function eachRed(n) { redCounts[n]++; });
+    blueCounts[draw.blue]++;
+  });
+
+  function toWeights(counts, max) {
+    var peak = 0;
+    var n;
+    for (n = 1; n <= max; n++) {
+      if (counts[n] > peak) peak = counts[n];
+    }
+
+    var out = [];
+    for (n = 1; n <= max; n++) {
+      out[n] = mode === DRAW_MODE_COLD ? (peak - counts[n]) + 1 : counts[n] + 1;
+    }
+    return out;
+  }
+
+  return {
+    mode: mode,
+    from: draws[0].issue,
+    to: draws[draws.length - 1].issue,
+    span: draws.length,
+    redCounts: redCounts,
+    blueCounts: blueCounts,
+    reds: toWeights(redCounts, SSQ_RULES.redMax),
+    blues: toWeights(blueCounts, SSQ_RULES.blueMax)
+  };
+}
+
+/**
+ * 加权无放回抽一组双色球（Efraimidis–Spirakis）：
+ * 每个红球按权重 w 生成 key = u^(1/w)，取 key 最大的 6 个；
+ * 蓝球按权重轮盘抽 1 个。权重越大概率越高，但不是必选。
+ * 同一组权重 + 同一 basisText + 同一号源与序号 → 结果完全可复现。
+ *
+ * @param {object} weights - recentWeights 的返回值
+ * @param {string} basisText - 窗口标识，参与种子
+ * @param {number} salt - 序号
+ * @param {number} seedSource - 个人号源
+ * @returns {{ reds: number[], blue: number }}
+ */
+function drawNumbersWeighted(weights, basisText, salt, seedSource) {
+  var random = createRandom(hashSeed(basisText + "#" + seedSource + "#" + salt));
+
+  var scored = [];
+  var n;
+  for (n = SSQ_RULES.redMin; n <= SSQ_RULES.redMax; n++) {
+    var u = random();
+    if (u <= 0) u = 1e-12;
+    scored.push({ n: n, key: Math.pow(u, 1 / weights.reds[n]) });
+  }
+  scored.sort(function byKeyDesc(a, b) { return b.key - a.key; });
+
+  var reds = scored
+    .slice(0, SSQ_RULES.redCount)
+    .map(function pickNumber(item) { return item.n; })
+    .sort(function ascending(a, b) { return a - b; });
+
+  var total = 0;
+  var b;
+  for (b = SSQ_RULES.blueMin; b <= SSQ_RULES.blueMax; b++) {
+    total += weights.blues[b];
+  }
+
+  var roll = random() * total;
+  var acc = 0;
+  var blue = SSQ_RULES.blueMax;
+  for (b = SSQ_RULES.blueMin; b <= SSQ_RULES.blueMax; b++) {
+    acc += weights.blues[b];
+    if (roll < acc) {
+      blue = b;
+      break;
+    }
+  }
+
+  return { reds: reds, blue: blue };
+}
+
 /**
  * 生成一个 6 位号源。
  * 刻意避开 0 开头（会变成 5 位，手抄到手机上容易看错）。
@@ -1661,6 +1853,22 @@ function resolveSeedSource() {
  * @returns {{ reds: number[], blue: number, basisText: string }} 号码与依据
  */
 function generateDraw(almanac, salt) {
+  if (state.drawMode !== DRAW_MODE_SKY) {
+    var weights = recentWeights(state.drawMode);
+    if (weights) {
+      /* 依据文本就是窗口标识，参与种子：窗口换了号自然跟着换 */
+      var modeBasis = (state.drawMode === DRAW_MODE_HOT ? "HOT|" : "COLD|") +
+        weights.from + "-" + weights.to;
+      var picked = drawNumbersWeighted(weights, modeBasis, salt, state.seedSource);
+      return {
+        reds: picked.reds,
+        blue: picked.blue,
+        basisText: modeBasis
+      };
+    }
+    /* 归档没加载完或不足 50 期：退回天象，不拿残缺样本凑数 */
+  }
+
   var basisText = [
     almanac.dateKey,
     almanac.yearGanzhiText,
@@ -1781,6 +1989,11 @@ var state = {
   seedSource: 0,
   /** 一次买几注，1–5。第 i 注用 salt + i，所以注数变了前面几注不变 */
   ticketCount: 1,
+  /**
+   * 取号方式：sky 天象（默认）/ hot 近 50 期热号 / cold 近 50 期冷号。
+   * 热号、冷号用开奖归档里的近 50 期频次加权抽球，数据不足时退回天象。
+   */
+  drawMode: "sky",
   savedNumbers: [],
   lastDraw: {
     issue: "",
@@ -1795,7 +2008,8 @@ var state = {
   confirmed: null,
   /**
    * 开奖号归档：期号 → { reds, blue, date }，来自 history.json 的近 100 期。
-   * 只给「我的号码」里没存开奖号的旧记录补中奖高亮，不参与取号。
+   * 两个用途：「我的号码」里没存开奖号的旧记录补高亮；
+   * 热号 / 冷号模式统计近 50 期频次。
    * null = 还没加载，{} = 加载过但没内容
    */
   drawArchive: null
@@ -1842,6 +2056,7 @@ function cacheDom() {
     "moonName", "moonNote", "moonFill",
     "mainBalls", "numsBasis", "savedList", "savedCount",
     "ticketValue", "ticketAmount", "btnTicketMinus", "btnTicketPlus",
+    "btnModeSky", "btnModeHot", "btnModeCold",
     "confirmPanel", "confirmBadge", "confirmText", "btnConfirm", "btnUnconfirm",
     "checkResult",
     "drawStatus", "drawNote", "drawIssue", "drawDate", "drawStats",
@@ -1911,6 +2126,78 @@ function ballHtml(number, type, small, mark) {
   return '<span class="' + cls + '">' + text + "</span>";
 }
 
+/**
+ * 频次榜文案：热号取出现最多的前 take 个，冷号取出现最少的前 take 个。
+ * 次数相同时按号码升序，保证同一份数据每次渲染都一样。
+ * @param {number[]} counts - 下标即号码的出现次数
+ * @param {number} max - 号码上限
+ * @param {number} take - 取几个
+ * @param {boolean} hottest - true 取最多，false 取最少
+ */
+function rankedText(counts, max, take, hottest) {
+  var nums = [];
+  var n;
+  for (n = 1; n <= max; n++) nums.push({ n: n, c: counts[n] });
+  nums.sort(function order(a, b) {
+    if (a.c !== b.c) return hottest ? b.c - a.c : a.c - b.c;
+    return a.n - b.n;
+  });
+  return nums.slice(0, take).map(function toText(x) {
+    return x.n + "号" + x.c + "次";
+  }).join(" · ");
+}
+
+/**
+ * 号码下方的「取号依据」文案。
+ * 显示什么就按什么算：天象模式写天象，热号 / 冷号写窗口与频次规则。
+ * @param {object} a - 天象
+ * @param {number} count - 注数
+ */
+function numbersBasisHtml(a, count) {
+  var mode = state.drawMode;
+  var seedLine = '<br><span class="nums-seed">号源 ' + state.seedSource +
+    " · 换设备时在网址后加 <b>?seed=" + state.seedSource + "</b> 就能对齐</span>";
+
+  if (mode !== DRAW_MODE_SKY) {
+    var w = recentWeights(mode);
+    if (w) {
+      var hot = mode === DRAW_MODE_HOT;
+      var label = hot ? "热号" : "冷号";
+      var rule = hot ? "出现越多的球越容易被抽到" : "出现越少的球越容易被抽到";
+      return (
+        "本期按 <b>近 " + w.span + " 期" + label + "</b>取号 · 第 " + w.from + "–" + w.to + " 期 · " + rule +
+        "<br>红球" + (hot ? "最多" : "最少") + "：" + rankedText(w.redCounts, SSQ_RULES.redMax, 6, hot) +
+        "<br>蓝球" + (hot ? "最多" : "最少") + "：" + rankedText(w.blueCounts, SSQ_RULES.blueMax, 3, hot) +
+        "<br>频次只记录过去，不提高中奖概率，也不影响开奖" +
+        "<br>" + (count === 1
+          ? "一期一组，开奖前不管哪天打开都是这组号"
+          : "一期 " + count + " 注，开奖前不管哪天打开都是这 " + count + " 注") +
+        seedLine
+      );
+    }
+    /* 归档还没到 / 不足 50 期：这次实际按天象算的，依据就照实写天象 */
+  }
+
+  var isHistory = a.dateKey !== targetDrawDateKey(state.activeDate);
+  var fallbackNote = mode !== DRAW_MODE_SKY
+    ? "近 " + HOT_WINDOW + " 期开奖号还没加载完（或不足 " + HOT_WINDOW + " 期），这次先按天象取号<br>"
+    : "";
+
+  return fallbackNote +
+    (isHistory ? "回看 " : "本期按 ") +
+    "<b>" + a.month + " 月 " + a.day + " 日</b>天象取号：" +
+    "<b>" + a.dayGanzhiText + "日</b> · " +
+    "<b>" + a.spiritName + "日</b> · " +
+    "<b>" + a.elementName + "</b> · " +
+    a.solarTermName +
+    "<br>" + (isHistory
+      ? "回看某一天就用那天的天象，换日期就换号"
+      : (count === 1
+        ? "一期一组，开奖前不管哪天打开都是这组号"
+        : "一期 " + count + " 注，开奖前不管哪天打开都是这 " + count + " 注")) +
+    seedLine;
+}
+
 /** 渲染今日号码（一期 N 注，换号靠「换一批」加序号） */
 function renderNumbers() {
   var a = state.drawAlmanac || state.almanac;
@@ -1939,28 +2226,45 @@ function renderNumbers() {
     }).join("");
   }
 
-  var isHistory = a.dateKey !== targetDrawDateKey(state.activeDate);
-  var count = tickets.length;
-
-  dom.numsBasis.innerHTML =
-    (isHistory ? "回看 " : "本期按 ") +
-    "<b>" + a.month + " 月 " + a.day + " 日</b>天象取号：" +
-    "<b>" + a.dayGanzhiText + "日</b> · " +
-    "<b>" + a.spiritName + "日</b> · " +
-    "<b>" + a.elementName + "</b> · " +
-    a.solarTermName +
-    "<br>" + (isHistory
-      ? "回看某一天就用那天的天象，换日期就换号"
-      : (count === 1
-        ? "一期一组，开奖前不管哪天打开都是这组号"
-        : "一期 " + count + " 注，开奖前不管哪天打开都是这 " + count + " 注")) +
-    '<br><span class="nums-seed">号源 ' + state.seedSource +
-    " · 换设备时在网址后加 <b>?seed=" + state.seedSource + "</b> 就能对齐</span>";
+  dom.numsBasis.innerHTML = numbersBasisHtml(a, tickets.length);
 
   renderTicketBar();
 
   /* 号码变了，确认区的「是否仍是这组」要跟着刷新 */
   renderConfirmView();
+}
+
+/** 取号方式三选一：切中哪个就亮哪个 */
+function renderModeSwitch() {
+  var pairs = [
+    { el: dom.btnModeSky, mode: DRAW_MODE_SKY },
+    { el: dom.btnModeHot, mode: DRAW_MODE_HOT },
+    { el: dom.btnModeCold, mode: DRAW_MODE_COLD }
+  ];
+  pairs.forEach(function each(item) {
+    if (!item.el) return;
+    var active = item.mode === state.drawMode;
+    item.el.className = "mode-btn" + (active ? " mode-btn--active" : "");
+    item.el.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+/**
+ * 切换取号方式：号码按新方式重算，确认过的那组不受影响。
+ * 热号 / 冷号数据没到位时，会当场说明实际按天象取的。
+ */
+function setDrawMode(mode) {
+  var next = clampDrawMode(mode);
+  if (next === state.drawMode) return;
+
+  state.drawMode = next;
+  writeStorage(STORAGE_KEYS.drawMode, next);
+  renderModeSwitch();
+  renderNumbers();
+
+  if (next !== DRAW_MODE_SKY && !recentWeights(next)) {
+    showToast("近 " + HOT_WINDOW + " 期开奖号还没到位，先按天象取号");
+  }
 }
 
 /** 注数条的显示：数字、金额、两端按钮是否禁用 */
@@ -2109,8 +2413,12 @@ function loadDrawArchive() {
         };
         added++;
       }
-      /* 归档补齐后重渲染一次，「我的号码」里的旧记录这时才亮起来 */
-      if (added) renderSaved();
+      /* 归档补齐后重渲染一次：「我的号码」里的旧记录这时才亮起来；
+         热号 / 冷号要等归档到位才算得出「近 50 期」，这时把号重算一遍 */
+      if (added) {
+        renderSaved();
+        if (state.drawMode !== DRAW_MODE_SKY) renderNumbers();
+      }
     })
     .catch(function onFail() {
       /* 离线打开、file:// 都会走到这里，属于预期 */
@@ -2327,6 +2635,7 @@ function refreshAll() {
   state.almanac = computeAlmanac(state.activeDate);
   state.drawAlmanac = computeAlmanac(drawAlmanacDate(state.activeDate));
   renderSky();
+  renderModeSwitch();
   renderNumbers();
   renderCountdown();
 }
@@ -2441,12 +2750,24 @@ function fallbackCopy(text) {
   document.body.removeChild(area);
 }
 
+/** 复制文本的开头：标明这批号是按什么取的 */
+function drawBasisHead(a) {
+  if (state.drawMode !== DRAW_MODE_SKY) {
+    var w = recentWeights(state.drawMode);
+    if (w) {
+      return "近" + w.span + "期" + (state.drawMode === DRAW_MODE_HOT ? "热号" : "冷号") +
+        " 第" + w.from + "–" + w.to + "期";
+    }
+  }
+  return a.dateKey + " " + a.dayGanzhiText + "日 " + a.spiritName + "日";
+}
+
 /** 把当前这批号格式化成可复制的文本 */
 function currentDrawText() {
   var a = state.drawAlmanac || state.almanac;
   var tickets = drawTickets(a, state.salt, state.ticketCount);
   var pad = function withZero(n) { return n < 10 ? "0" + n : String(n); };
-  var head = a.dateKey + " " + a.dayGanzhiText + "日 " + a.spiritName + "日";
+  var head = drawBasisHead(a);
 
   if (tickets.length === 1) {
     return head + "\n红球 " + tickets[0].reds.map(pad).join(" ") +
@@ -3388,6 +3709,10 @@ function bindEvents() {
     changeTicketCount(1);
   });
 
+  dom.btnModeSky.addEventListener("click", function onSkyMode() { setDrawMode(DRAW_MODE_SKY); });
+  dom.btnModeHot.addEventListener("click", function onHotMode() { setDrawMode(DRAW_MODE_HOT); });
+  dom.btnModeCold.addEventListener("click", function onColdMode() { setDrawMode(DRAW_MODE_COLD); });
+
   dom.btnConfirm.addEventListener("click", confirmDraw);
   dom.btnUnconfirm.addEventListener("click", unconfirmDraw);
 
@@ -3424,6 +3749,7 @@ function bootstrap() {
   /* 号源要在第一次算号之前定下来，否则会先按 0 算出一组再跳一次 */
   state.seedSource = resolveSeedSource();
   state.ticketCount = clampTicketCount(readStorage(STORAGE_KEYS.ticketCount, 1));
+  state.drawMode = clampDrawMode(readStorage(STORAGE_KEYS.drawMode, DRAW_MODE_SKY));
 
   bindEvents();
   refreshAll();
