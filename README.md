@@ -314,7 +314,7 @@ https 页面不会去碰 http 本地地址，避免浏览器按混合内容拦�
 
 ```
 双色球天象选号/
-├── index.html                     全部样式、算法与交互（约 121 KB）
+├── index.html                     全部样式、算法与交互（约 118 KB）
 ├── data.json                      Pages 用的开奖快照，由 sync-push.bat 更新
 ├── history.json                   近 100 期开奖记录（含号码，页面用来补旧记录高亮）
 ├── server.js                      零依赖 Node 服务：静态托管 + 开奖数据转发
